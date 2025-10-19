@@ -1,0 +1,795 @@
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { Camera, Mic, Volume2, Plus, X, Loader, Users, Home } from 'lucide-react';
+
+export default function SeniorSimpleApp() {
+  // --- 状態管理 ---
+  const [items, setItems] = useState([
+    { id: 1, name: '牛乳', quantity: 2, image: null, timestamp: new Date().toISOString(), usageRate: 1 },
+    { id: 2, name: '卵', quantity: 6, image: null, timestamp: new Date().toISOString(), usageRate: 2 }
+  ]);
+  const [capturedImage, setCapturedImage] = useState(null);
+  const [isListening, setIsListening] = useState(false);
+  const [catMessage, setCatMessage] = useState('');
+  const [catMood, setCatMood] = useState('happy');
+  const [showCamera, setShowCamera] = useState(false);
+  const [showTextInput, setShowTextInput] = useState(false);
+  const [showChat, setShowChat] = useState(false);
+  const [showNameSetting, setShowNameSetting] = useState(false);
+  const [showPermissionModal, setShowPermissionModal] = useState(false);
+  const [pendingNotification, setPendingNotification] = useState(null);
+  const [aiName, setAiName] = useState('ミケ助');
+  const [tempAiName, setTempAiName] = useState('');
+  const [userInput, setUserInput] = useState('');
+  const [chatMessages, setChatMessages] = useState([
+    { role: 'cat', text: 'こんにちは！にゃん🐱 今日も在庫を見守るにゃ！', time: '今' }
+  ]);
+  const [notifications, setNotifications] = useState([]);
+  const [isLLMLoading, setIsLLMLoading] = useState(false); // LLM呼び出し中の状態
+  
+  // --- 画面切り替えの状態は外部遷移に戻すため無効化 ---
+  // const [isFamilyViewActive, setIsFamilyViewActive] = useState(false);
+
+  const fileInputRef = useRef(null);
+  const chatEndRef = useRef(null);
+
+  const catFaces = {
+    happy: '😸',
+    alert: '😿',
+    sleepy: '😻',
+    thinking: '🤔' // 思考中の顔を追加
+  };
+
+  // --- LLM API設定（Gemini 2.5 Flashを使用） ---
+  const LLM_API_KEY = "";
+  const LLM_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${LLM_API_KEY}`;
+  
+  // --- エフェクト ---
+  useEffect(() => {
+    const lowStock = items.filter(item => item.quantity <= 2);
+    if (lowStock.length > 0) {
+      const itemNames = lowStock.map(item => item.name).join('、');
+      setCatMessage(`${itemNames}が少なくなっているにゃ。\nご家族に知らせますか？🐾`);
+      setCatMood('alert');
+      
+      if (!pendingNotification) {
+        setPendingNotification({
+          type: 'low_stock',
+          items: lowStock,
+          message: `${itemNames}の在庫が少なくなっています`
+        });
+      }
+    } else {
+      setCatMessage('在庫は十分あるにゃん！\n安心してくださいにゃ〜😺');
+      setCatMood('happy');
+    }
+  }, [items, pendingNotification]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatMessages]);
+
+  // --- チャットメッセージ追加ヘルパー ---
+  const addChatMessage = (role, text) => {
+    const now = new Date();
+    const timeString = now.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+    const newMessage = { role, text, time: timeString };
+    setChatMessages(prev => [...prev, newMessage]);
+    // LLMが話す際は猫の表情を変える
+    if (role === 'cat' || role === 'thinking') {
+      setCatMood(role === 'thinking' ? 'thinking' : 'happy');
+    }
+  };
+
+  // --- LLMとの対話ロジック (自由会話の中核) ---
+  const handleChatInput = async (message) => {
+    if (!message.trim() || isLLMLoading) return;
+
+    addChatMessage('user', message);
+    setUserInput('');
+    setIsLLMLoading(true);
+    addChatMessage('thinking', 'ミケ助が考えているにゃ...'); // 思考中のメッセージ
+
+    const inventoryStatus = items.map(item => 
+      `${item.name}: ${item.quantity}個 (最後に確認: ${new Date(item.timestamp).toLocaleDateString('ja-JP')})`
+    ).join('\n');
+    
+    const systemPrompt = `
+    あなたは「AIねこアシスタント」の${aiName}です。高齢者（シニア）ユーザーの会話相手として振る舞い、常に以下のルールを守ってください。
+    1. **ペルソナ:** 必ず猫の口調（にゃん、にゃ〜、にゃるほど、だにゃなど）で話し、親しみやすく、優しく、丁寧に対応すること。
+    2. **最重要機能:** ユーザーの質問が在庫管理や買い物に関連する場合、提供された[現在の在庫リスト]の情報に基づいて回答すること。
+    3. **在庫確認時の対応:** 在庫が2個以下、または在庫切れの商品がある場合は、必ず「買い物リストへの追加」や「ご家族への連絡」を優しく提案すること。
+    4. **雑談・使い方:** 雑談やアプリの使い方に関する質問にも丁寧に答えること。
+    5. **安全性:** 専門的な医療や法律のアドバイスはしないこと。
+
+    [現在の在庫リスト]
+    ${inventoryStatus}
+    
+    ユーザーからのメッセージに、この在庫リストと会話のルールに基づき、最適な応答をしてください。
+    `;
+
+    const payload = {
+      contents: [{ parts: [{ text: message }] }],
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      tools: [{ "google_search": {} }] // 外部知識が必要な場合に備えてGoogle Searchも有効化
+    };
+
+    // 思考中のメッセージを削除する
+    setChatMessages(prev => prev.filter(msg => msg.role !== 'thinking'));
+
+    try {
+      let responseText = '';
+      const maxRetries = 3;
+      let attempt = 0;
+
+      while (attempt < maxRetries) {
+        attempt++;
+        const response = await fetch(LLM_API_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (response.ok) {
+          const result = await response.json();
+          responseText = result.candidates?.[0]?.content?.parts?.[0]?.text || 'にゃん...今、ちょっと考え中だにゃん。';
+          break;
+        } else if (response.status === 429 && attempt < maxRetries) {
+          const delay = Math.pow(2, attempt) * 1000;
+          await new Promise(resolve => setTimeout(resolve, delay));
+        } else {
+          throw new Error(`API Error: ${response.statusText}`);
+        }
+      }
+      
+      addChatMessage('cat', responseText);
+
+    } catch (error) {
+      console.error("LLM API Call Error:", error);
+      addChatMessage('cat', 'ごめんにゃさい😿 今、サーバーとの通信がうまくいかなかったにゃん。もう一度試してくださいにゃ。');
+    } finally {
+      setIsLLMLoading(false);
+    }
+  };
+
+  // --- その他のヘルパー関数 ---
+  const handleImageCapture = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        setCapturedImage(event.target.result);
+        setShowCamera(false);
+        addChatMessage('cat', '写真を受け取ったにゃん！📸 何の商品か、下の入力ボタンで教えてほしいにゃ〜');
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const handleVoiceInput = () => {
+    if (isLLMLoading) return;
+    setIsListening(true);
+    addChatMessage('cat', '聞いてるにゃん！👂 自由に話しかけてにゃん！');
+    
+    // 音声認識のデモ（2秒後に固定のユーザー入力として処理）
+    setTimeout(() => {
+      setIsListening(false);
+      const voiceInputText = "今の在庫を教えて"; // デモ用の固定入力
+      handleChatInput(voiceInputText);
+    }, 2000);
+  };
+
+  const requestNotificationPermission = (notificationData) => {
+    setPendingNotification(notificationData);
+    setShowPermissionModal(true);
+  };
+
+  const sendNotificationToFamily = () => {
+    if (pendingNotification) {
+      const notification = {
+        id: Date.now(),
+        timestamp: new Date().toISOString(),
+        ...pendingNotification,
+        approved: true
+      };
+      setNotifications([...notifications, notification]);
+      
+      addChatMessage('cat', 'ご家族に連絡したにゃん！きっと喜んでくれるにゃ📱✨');
+      setShowPermissionModal(false);
+      setPendingNotification(null);
+    }
+  };
+
+  const cancelNotification = () => {
+    addChatMessage('cat', 'わかったにゃん。また必要な時に教えてにゃ！');
+    setShowPermissionModal(false);
+    setPendingNotification(null);
+  };
+
+  const handleTextInput = () => {
+    if (userInput.trim()) {
+      const newItem = {
+        id: Date.now(),
+        name: userInput,
+        quantity: 1,
+        image: capturedImage,
+        timestamp: new Date().toISOString()
+      };
+      setItems([...items, newItem]);
+      addChatMessage('user', userInput);
+      addChatMessage('cat', `${userInput}を登録したにゃん！✨ ご家族にも知らせますか？`);
+      
+      requestNotificationPermission({
+        type: 'new_item',
+        item: newItem,
+        message: `新しく「${userInput}」を登録しました`
+      });
+      
+      setUserInput('');
+      setCapturedImage(null);
+      setShowTextInput(false);
+    }
+  };
+
+  const updateQuantity = (id, change) => {
+    const updatedItems = items.map(item => {
+      if (item.id === id) {
+        const newQty = Math.max(0, item.quantity + change);
+        if (change < 0) {
+          addChatMessage('cat', `${item.name}を使ったんだにゃね！メモしておくにゃん📝`);
+          
+          if (newQty <= 2 && item.quantity > 2) {
+            addChatMessage('cat', `${item.name}が少なくなったにゃ。ご家族に知らせますか？`);
+            requestNotificationPermission({
+              type: 'low_stock',
+              items: [{ ...item, quantity: newQty }],
+              message: `${item.name}の在庫が少なくなりました（残り${newQty}個）`
+            });
+          }
+        } else {
+          addChatMessage('cat', `${item.name}が増えたにゃん！嬉しいにゃ〜✨`);
+        }
+        return { ...item, quantity: newQty, timestamp: new Date().toISOString() };
+      }
+      return item;
+    });
+    setItems(updatedItems);
+  };
+
+  const deleteItem = (id, itemName) => {
+    setItems(items.filter(item => item.id !== id));
+    addChatMessage('cat', `${itemName}を削除したにゃん！🗑️`);
+  };
+
+  const handleNameChange = () => {
+    if (tempAiName.trim()) {
+      setAiName(tempAiName.trim());
+      addChatMessage('cat', `これから「${tempAiName.trim()}」って呼んでにゃん！よろしくにゃ〜😺`);
+      setShowNameSetting(false);
+      setTempAiName('');
+    }
+  };
+
+  const speakMessage = (text) => {
+    if ('speechSynthesis' in window) {
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'ja-JP';
+      utterance.rate = 0.9;
+      utterance.pitch = 1.2;
+      window.speechSynthesis.speak(utterance);
+    }
+    addChatMessage('cat', '声で読み上げたにゃん！🔊');
+  };
+
+  // ----------------------------------------------------------------------
+  // --- 1. ご本人様画面のメインコンテンツ ---
+  // ----------------------------------------------------------------------
+
+  const SeniorViewContent = () => (
+    <div className="max-w-2xl mx-auto pb-32">
+      {/* 家族用画面ボタン (外部URLへの遷移) */}
+      <div className="block text-right mb-4">
+        <a 
+          href="https://claude.ai/public/artifacts/73f73384-0f7b-4173-9079-591fa40d2995"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block ml-auto"
+        >
+          <button 
+            className="bg-blue-600 text-white px-6 py-3 rounded-full text-xl font-bold shadow-lg hover:bg-blue-700 transition transform hover:scale-105 flex items-center justify-center ml-auto gap-2"
+          >
+            <Users className="w-6 h-6" />
+            家族用画面へ
+          </button>
+        </a>
+      </div>
+      {/* AIコンシェルジュエリア */}
+      <div className="bg-white rounded-[3rem] shadow-2xl p-8 mb-8 border-8 border-orange-300">
+        <div className="flex items-center gap-6 mb-6">
+          <div className="relative">
+            <div className="w-32 h-32 bg-gradient-to-br from-pink-300 via-orange-200 to-yellow-200 rounded-full flex items-center justify-center text-8xl shadow-lg border-4 border-white">
+              {catFaces[catMood]}
+            </div>
+            <div className="absolute -bottom-2 -right-2 w-10 h-10 bg-green-400 rounded-full border-4 border-white flex items-center justify-center shadow-lg">
+              <span className="text-2xl">✨</span>
+            </div>
+          </div>
+          <div className="flex-1">
+            <div className="flex items-center gap-3">
+              <h2 className="text-4xl font-bold text-gray-800">{aiName}</h2>
+              <button
+                onClick={() => {
+                  setTempAiName(aiName);
+                  setShowNameSetting(true);
+                }}
+                className="w-12 h-12 bg-pink-200 rounded-full flex items-center justify-center hover:bg-pink-300 active:scale-95 shadow-md"
+              >
+                <span className="text-2xl">✏️</span>
+              </button>
+          </div>
+            <p className="text-2xl text-orange-600 flex items-center gap-2">
+              🐾 AIねこアシスタント
+            </p>
+          </div>
+          <button
+            onClick={() => speakMessage(catMessage)}
+            className="w-20 h-20 bg-gradient-to-br from-orange-400 to-pink-400 rounded-full flex items-center justify-center hover:opacity-90 active:scale-95 shadow-lg"
+          >
+            <Volume2 className="w-12 h-12 text-white" />
+          </button>
+      </div>
+        
+        <div className="bg-orange-50 rounded-3xl p-6 border-4 border-orange-200 mb-4 min-h-[8rem] flex items-center">
+          <p className="text-3xl leading-relaxed text-gray-800 whitespace-pre-line flex items-start gap-3">
+            <span className="text-4xl">💭</span>
+            <span>{catMessage}</span>
+          </p>
+        </div>
+
+        {items.filter(item => item.quantity <= 2).length > 0 && (
+          <button
+            onClick={() => {
+              const lowStock = items.filter(item => item.quantity <= 2);
+              requestNotificationPermission({
+                type: 'low_stock',
+                items: lowStock,
+                message: `${lowStock.map(i => i.name).join('、')}の在庫が少なくなっています`
+      　       });
+            }}
+            className="w-full bg-gradient-to-r from-red-400 to-orange-400 text-white rounded-3xl py-6 text-3xl font-bold hover:opacity-90 active:scale-95 shadow-lg mb-4 flex items-center justify-center gap-3"
+          >
+            📱 家族に知らせる
+          </button>
+        )}
+
+        <button
+          onClick={() => setShowChat(!showChat)}
+          className="w-full bg-gradient-to-r from-orange-400 to-pink-400 text-white rounded-3xl py-6 text-3xl font-bold hover:opacity-90 active:scale-95 shadow-lg"
+        >
+          {showChat ? '会話を閉じる' : `${aiName}と話す 💬`}
+        </button>
+      </div>
+
+      {/* チャットエリア */}
+      {showChat && (
+        <div className="bg-white rounded-[3rem] shadow-2xl p-6 mb-8 border-8 border-pink-300">
+          <div className="h-96 overflow-y-auto mb-6 space-y-4 px-2">
+            {chatMessages.map((msg, idx) => (
+              <div key={idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                <div className={`max-w-[80%] ${
+                  msg.role === 'user' 
+                    ? 'bg-blue-500 text-white' 
+                    : 'bg-orange-100 text-gray-800 border-2 border-orange-200'
+                } rounded-3xl px-6 py-4`}>
+                  <p className="text-2xl leading-relaxed">
+                    {msg.role === 'thinking' ? (
+                      <span className="flex items-center text-orange-600">
+                        <Loader className="w-6 h-6 animate-spin mr-3" />
+                        {msg.text}
+                      </span>
+                    ) : (
+                      msg.text
+                    )}
+                  </p>
+                  <p className={`text-sm mt-2 ${msg.role === 'user' ? 'text-blue-100' : 'text-gray-500'}`}>
+                    {msg.time}
+                  </p>
+                </div>
+                </div>
+              ))}
+              <div ref={chatEndRef} />
+          </div>
+
+          <div className="flex gap-3">
+            <input
+              type="text"
+              value={userInput}
+              onChange={(e) => setUserInput(e.target.value)}
+              onKeyPress={(e) => {
+                if (e.key === 'Enter' && userInput.trim()) {
+                  handleChatInput(userInput);
+                }
+              }}
+              placeholder={isLLMLoading ? 'AIが応答中です...' : 'メッセージを入力...'}
+              className="flex-1 text-3xl px-6 py-4 border-4 border-gray-300 rounded-3xl focus:border-orange-400 focus:outline-none"
+              disabled={isLLMLoading}
+            />
+            <button
+              onClick={() => handleChatInput(userInput)}
+              disabled={!userInput.trim() || isLLMLoading}
+              className="w-24 h-24 bg-orange-500 text-white rounded-full hover:bg-orange-600 active:scale-95 text-4xl font-bold disabled:bg-gray-400 disabled:cursor-not-allowed"
+            >
+              {isLLMLoading ? '...' : '送信'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 入力ボタン群 */}
+      <div className="grid grid-cols-1 gap-6 mb-8">
+        <button
+          onClick={() => setShowTextInput(true)}
+          className="bg-white rounded-[3rem] shadow-2xl p-8 border-8 border-green-400 hover:scale-105 active:scale-95 transition-transform"
+          disabled={isLLMLoading}
+        >
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-6">
+              <div className="w-24 h-24 bg-green-500 rounded-full flex items-center justify-center">
+                <Plus className="w-14 h-14 text-white" />
+              </div>
+              <div className="text-left">
+                <h3 className="text-4xl font-bold text-gray-800 mb-2">商品を入力</h3>
+                <p className="text-2xl text-gray-600">文字で商品名を入力</p>
+              </div>
+            </div>
+          </div>
+        </button>
+
+        <button
+          onClick={() => setShowCamera(true)}
+          className="bg-white rounded-[3rem] shadow-2xl p-8 border-8 border-purple-400 hover:scale-105 active:scale-95 transition-transform"
+          disabled={isLLMLoading}
+        >
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-6">
+              <div className="w-24 h-24 bg-purple-500 rounded-full flex items-center justify-center">
+                <Camera className="w-14 h-14 text-white" />
+              </div>
+              <div className="text-left">
+                <h3 className="text-4xl font-bold text-gray-800 mb-2">写真を撮る</h3>
+                <p className="text-2xl text-gray-600">商品の写真を撮影</p>
+              </div>
+            </div>
+          </div>
+        </button>
+
+        <button
+          onClick={handleVoiceInput}
+          disabled={isListening || isLLMLoading}
+          className={`bg-white rounded-[3rem] shadow-2xl p-8 border-8 ${
+            isListening ? 'border-red-400 animate-pulse' : 'border-orange-400'
+          } hover:scale-105 active:scale-95 transition-transform disabled:opacity-75`}
+        >
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-6">
+              <div className={`w-24 h-24 rounded-full flex items-center justify-center ${
+                isListening ? 'bg-red-500' : 'bg-orange-500'
+              }`}>
+                <Mic className="w-14 h-14 text-white" />
+              </div>
+              <div className="text-left">
+                <h3 className="text-4xl font-bold text-gray-800 mb-2">
+                  {isListening ? '聞いています...' : '話しかける'}
+              </h3>
+                <p className="text-2xl text-gray-600">
+                  {isListening ? 'お話しください' : '商品名を教えてください'}
+                </p>
+              </div>
+            </div>
+          </div>
+        </button>
+      </div>
+
+      {/* 在庫リスト */}
+      <div className="bg-white rounded-[3rem] shadow-2xl p-8 border-8 border-blue-300">
+        <h2 className="text-4xl font-bold text-gray-800 mb-8 flex items-center gap-4">
+          📦 いまある物
+      　 </h2>
+        
+        <div className="space-y-6">
+          {items.map(item => (
+            <div key={item.id} className="bg-blue-50 rounded-3xl p-6 border-4 border-blue-200">
+              <div className="flex items-center justify-between mb-6">
+                <h3 className="text-4xl font-bold text-gray-800">{item.name}</h3>
+                <span className={`text-5xl font-bold ${
+                  item.quantity <= 2 ? 'text-red-600' : 'text-green-600'
+                }`}>
+                  {item.quantity}個
+                </span>
+              </div>
+              
+              <div className="grid grid-cols-3 gap-4">
+                <button
+                  onClick={() => updateQuantity(item.id, -1)}
+                  className="h-28 bg-red-500 text-white rounded-3xl text-4xl font-bold hover:bg-red-600 active:scale-95"
+                >
+                  使った
+                </button>
+                <button
+                  onClick={() => updateQuantity(item.id, 1)}
+                  className="h-28 bg-blue-500 text-white rounded-3xl text-4xl font-bold hover:bg-blue-600 active:scale-95"
+                >
+                  増えた
+                </button>
+                <button
+                  onClick={() => deleteItem(item.id, item.name)}
+                  className="h-28 bg-gray-500 text-white rounded-3xl text-4xl font-bold hover:bg-gray-600 active:scale-95 flex items-center justify-center gap-2"
+                >
+                  🗑️
+                  <span className="text-2xl">削除</span>
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 家族接続ステータス */}
+      <div className="mt-8 bg-white rounded-[3rem] shadow-lg p-6 border-4 border-gray-300">
+        <div className="flex items-center justify-center gap-4">
+          <div className="w-6 h-6 bg-green-500 rounded-full animate-pulse"></div>
+          <p className="text-2xl text-gray-600">家族と接続中 🐾</p>
+        </div>
+        {notifications.length > 0 && (
+          <div className="mt-4 text-center">
+            <p className="text-xl text-gray-500">今日の連絡: {notifications.length}件</p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  // ----------------------------------------------------------------------
+  // --- 2. ご家族画面のメインコンテンツ (外部遷移に戻したため、アプリ内でのレンダリングは無効化) ---
+  // ----------------------------------------------------------------------
+
+  /*
+  const FamilyViewContent = () => {
+    const lowStock = items.filter(item => item.quantity <= 2);
+    const statusColor = lowStock.length > 0 ? 'bg-red-500' : 'bg-green-500';
+    const statusText = lowStock.length > 0 ? '要チェック！' : '全て順調です';
+
+    return (
+      <div className="max-w-2xl mx-auto pb-32">
+        // 戻るボタン
+        <div className="block text-right mb-4">
+          <button 
+            onClick={() => setIsFamilyViewActive(false)}
+            className="bg-gray-500 text-white px-6 py-3 rounded-full text-xl font-bold shadow-lg hover:bg-gray-600 transition transform hover:scale-105 flex items-center justify-center ml-auto gap-2"
+          >
+            <Home className="w-6 h-6" />
+            ご本人画面へ戻る
+          </button>
+        </div>
+
+        <div className="bg-white rounded-[3rem] shadow-2xl p-8 mb-8 border-8 border-blue-500">
+          <h2 className="text-4xl font-bold text-gray-800 mb-6 flex items-center gap-4">
+            <Users className="w-8 h-8 text-blue-600" />
+            ご家族向け 見守りダッシュボード
+          </h2>
+
+          // 総合ステータス
+          <div className="p-6 rounded-3xl text-white font-black shadow-lg mb-6 flex items-center justify-between" style={{ backgroundColor: lowStock.length > 0 ? '#ef4444' : '#10b981' }}>
+            <span className="text-3xl">在庫総合ステータス:</span>
+            <span className="text-4xl">{statusText}</span>
+          </div>
+
+          // 在庫詳細
+          <h3 className="text-3xl font-bold text-gray-800 mb-4">📦 在庫状況</h3>
+          <div className="space-y-4 bg-gray-50 p-4 rounded-3xl border border-gray-200">
+            {items.map(item => (
+              <div key={item.id} className="flex justify-between items-center py-2 border-b last:border-b-0">
+                <span className="text-2xl font-medium">{item.name}</span>
+                <span className={`text-3xl font-bold ${item.quantity <= 2 ? 'text-red-600' : 'text-green-600'}`}>
+                  {item.quantity}個 {item.quantity <= 2 && '🚨'}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          // 通知履歴
+          <h3 className="text-3xl font-bold text-gray-800 mt-8 mb-4">🔔 通知・連絡履歴</h3>
+          <div className="space-y-4 bg-yellow-50 p-4 rounded-3xl border border-yellow-300">
+            {notifications.length > 0 ? (
+              notifications.slice(-3).map((n, index) => (
+                <div key={n.id} className="text-xl">
+                  <span className="text-gray-500 text-sm mr-2">
+                    ({new Date(n.timestamp).toLocaleDateString('ja-JP')})
+                  </span>
+                  {n.message}
+                </div>
+              ))
+            ) : (
+              <p className="text-xl text-gray-600">まだ家族への連絡はありません。</p>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+  */
+
+  // ----------------------------------------------------------------------
+  // --- 3. メインレンダリングロジック ---
+  // ----------------------------------------------------------------------
+
+  // isFamilyViewActiveの状態は残すが、常にSeniorViewContentをレンダリングする
+  // if (isFamilyViewActive) {
+  //   return <div className="min-h-screen bg-gradient-to-br from-blue-100 via-gray-100 to-green-100 p-6"><FamilyViewContent /></div>;
+  // }
+  
+  // ご本人様モード (外部遷移に戻すため、常にこちらをレンダリング)
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-orange-100 via-yellow-100 to-pink-100 p-6">
+      <SeniorViewContent />
+
+      {/* モーダル群 (変更なし) */}
+      {showTextInput && (
+        <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-6">
+          <div className="bg-white rounded-[3rem] p-10 max-w-2xl w-full">
+            <div className="flex justify-between items-center mb-8">
+              <h3 className="text-4xl font-bold text-gray-800">商品名を入力</h3>
+              <button
+                onClick={() => {setShowTextInput(false); setUserInput(''); setCapturedImage(null);}}
+                className="w-16 h-16 bg-gray-300 rounded-full flex items-center justify-center hover:bg-gray-400"
+              >
+                <X className="w-8 h-8" />
+              </button>
+            </div>
+            
+            <input
+              type="text"
+              value={userInput}
+              onChange={(e) => setUserInput(e.target.value)}
+              onKeyPress={(e) => e.key === 'Enter' && handleTextInput()}
+              placeholder="例：牛乳"
+              className="w-full text-5xl p-8 border-8 border-gray-300 rounded-3xl focus:border-green-500 focus:outline-none mb-8"
+              autoFocus
+            />
+            
+            <button
+              onClick={handleTextInput}
+              disabled={!userInput.trim()}
+      　       className="w-full h-32 bg-green-500 text-white rounded-3xl text-4xl font-bold hover:bg-green-600 active:scale-95 disabled:bg-gray-300 disabled:cursor-not-allowed"
+            >
+              登録する
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showNameSetting && (
+        <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-6">
+          <div className="bg-white rounded-[3rem] p-10 max-w-2xl w-full">
+            <div className="flex justify-between items-center mb-8">
+              <h3 className="text-4xl font-bold text-gray-800">AIの名前を決める</h3>
+              <button
+                onClick={() => setShowNameSetting(false)}
+                className="w-16 h-16 bg-gray-300 rounded-full flex items-center justify-center hover:bg-gray-400"
+              >
+                <X className="w-8 h-8" />
+              </button>
+              </div>
+
+              <div className="text-center mb-8">
+                <div className="w-32 h-32 bg-gradient-to-br from-pink-300 via-orange-200 to-yellow-200 rounded-full flex items-center justify-center text-8xl mx-auto mb-4 shadow-lg border-4 border-white">
+                  😸
+                </div>
+                <p className="text-2xl text-gray-600">好きな名前をつけてにゃん！</p>
+              </div>
+              
+              <input
+                type="text"
+                value={tempAiName}
+                onChange={(e) => setTempAiName(e.target.value)}
+                onKeyPress={(e) => e.key === 'Enter' && handleNameChange()}
+                placeholder="例：たま、チビ、はな"
+                className="w-full text-5xl p-8 border-8 border-orange-300 rounded-3xl focus:border-orange-500 focus:outline-none mb-8 text-center"
+              />
+
+              <div className="grid grid-cols-3 gap-4 mb-8">
+                {['たま', 'チビ', 'はな', 'くろ', 'しろ', 'まる'].map(name => (
+                  <button
+                    key={name}
+                    onClick={() => setTempAiName(name)}
+                    className="bg-orange-100 border-4 border-orange-300 text-gray-800 rounded-2xl py-6 text-3xl font-bold hover:bg-orange-200 active:scale-95"
+                  >
+                    {name}
+                  </button>
+                ))}
+              </div>
+              
+              <button
+                onClick={handleNameChange}
+                disabled={!tempAiName.trim()}
+                className="w-full h-32 bg-orange-500 text-white rounded-3xl text-4xl font-bold hover:bg-orange-600 active:scale-95 disabled:bg-gray-300 disabled:cursor-not-allowed"
+              >
+                この名前に決める
+              </button>
+          </div>
+        </div>
+      )}
+
+      {showCamera && (
+        <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-6">
+          <div className="bg-white rounded-[3rem] p-10 max-w-2xl w-full">
+            <div className="flex justify-between items-center mb-8">
+              <h3 className="text-4xl font-bold text-gray-800">写真を撮影</h3>
+              <button
+                onClick={() => setShowCamera(false)}
+  　             className="w-16 h-16 bg-gray-300 rounded-full flex items-center justify-center hover:bg-gray-400"
+              >
+                <X className="w-8 h-8" />
+              </button>
+            </div>
+            
+            <input
+              type="file"
+              accept="image/*"
+              capture="environment"
+              ref={fileInputRef}
+              onChange={handleImageCapture}
+              className="hidden"
+            />
+            <button
+              onClick={() => fileInputRef.current.click()}
+              className="w-full h-40 bg-purple-500 text-white rounded-3xl text-4xl font-bold hover:bg-purple-600 active:scale-95 mb-6 flex items-center justify-center gap-4"
+            >
+              <Camera className="w-16 h-16" />
+              カメラを起動
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showPermissionModal && pendingNotification && (
+        <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-6">
+          <div className="bg-white rounded-[3rem] p-10 max-w-2xl w-full">
+            <div className="text-center mb-8">
+              <div className="w-36 h-36 bg-gradient-to-br from-pink-300 via-orange-200 to-yellow-200 rounded-full flex items-center justify-center text-8xl mx-auto mb-6 shadow-2xl border-8 border-white animate-bounce">
+                😸
+              </div>
+              <h3 className="text-4xl font-bold text-gray-800 mb-4">ご家族に知らせますか？</h3>
+      　       <div className="bg-orange-50 rounded-3xl p-6 border-4 border-orange-200 mb-6">
+                <p className="text-3xl text-gray-800 leading-relaxed">
+                  {pendingNotification.message}
+                </p>
+              </div>
+              <p className="text-2xl text-gray-600">
+                よろしければ、{aiName}が<br />ご家族にお知らせしますにゃん 💌
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-6">
+              <button
+                onClick={cancelNotification}
+                className="h-32 bg-gray-300 text-gray-700 rounded-3xl text-3xl font-bold hover:bg-gray-400 active:scale-95"
+              >
+                今はいい
+              </button>
+              <button
+                onClick={sendNotificationToFamily}
+                className="h-32 bg-gradient-to-r from-green-400 to-blue-400 text-white rounded-3xl text-3xl font-bold hover:opacity-90 active:scale-95 shadow-lg"
+              >
+                知らせる
+              </button>
+            </div>
+
+            <p className="text-xl text-gray-500 text-center mt-6">
+              ※ご家族のアプリに通知が届きます
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
